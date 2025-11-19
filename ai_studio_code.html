@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>3D Tetris (Three.js)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111; color: white; font-family: 'Arial', sans-serif; }
+        #ui { position: absolute; top: 10px; left: 10px; pointer-events: none; }
+        #score-board { font-size: 20px; font-weight: bold; }
+        #game-over { 
+            display: none; 
+            position: absolute; 
+            top: 50%; left: 50%; 
+            transform: translate(-50%, -50%); 
+            text-align: center; 
+            background: rgba(0,0,0,0.8); 
+            padding: 40px; 
+            border: 2px solid white; 
+            pointer-events: auto;
+        }
+        button { padding: 10px 20px; font-size: 16px; cursor: pointer; background: white; border: none; margin-top: 10px;}
+        button:hover { background: #ddd; }
+        #controls-hint { position: absolute; bottom: 10px; left: 10px; opacity: 0.7; font-size: 12px; }
+    </style>
+    <!-- Import Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="ui">
+        <div id="score-board">SCORE: 0</div>
+    </div>
+
+    <div id="controls-hint">
+        WASD: Move | Q/E: Rotate | SPACE: Drop | Mouse: Orbit View
+    </div>
+
+    <div id="game-over">
+        <h1>GAME OVER</h1>
+        <h2 id="final-score">Score: 0</h2>
+        <button onclick="location.reload()">Play Again</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- CONFIGURATION ---
+        const BOARD_WIDTH = 5;  // x axis
+        const BOARD_DEPTH = 5;  // z axis
+        const BOARD_HEIGHT = 12; // y axis
+        const CUBE_SIZE = 1;
+        const TICK_RATE = 1000; // ms
+        
+        let scene, camera, renderer, controls;
+        let gameBoard = []; // 3D array: [y][x][z]
+        let staticBlocksGroup; // ThreeJS group for locked blocks
+        let activePiece = null;
+        let lastTime = 0;
+        let dropCounter = 0;
+        let score = 0;
+        let isGameOver = false;
+
+        // --- SHAPES DEFINITION (3D Polyominoes) ---
+        // Coordinates relative to center [0,0,0]
+        const SHAPES = [
+            // I
+            { color: 0x00ffff, blocks: [[0,0,0], [1,0,0], [-1,0,0], [2,0,0]] }, 
+            // L
+            { color: 0xffa500, blocks: [[0,0,0], [1,0,0], [-1,0,0], [-1,0,1]] },
+            // J
+            { color: 0x0000ff, blocks: [[0,0,0], [1,0,0], [-1,0,0], [1,0,1]] },
+            // O
+            { color: 0xffff00, blocks: [[0,0,0], [1,0,0], [0,0,1], [1,0,1]] },
+            // T
+            { color: 0x800080, blocks: [[0,0,0], [1,0,0], [-1,0,0], [0,0,1]] },
+            // S
+            { color: 0x00ff00, blocks: [[0,0,0], [1,0,0], [0,0,1], [-1,0,1]] },
+            // Z
+            { color: 0xff0000, blocks: [[0,0,0], [-1,0,0], [0,0,1], [1,0,1]] }
+        ];
+
+        function init() {
+            // 1. Scene Setup
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x202020);
+
+            // 2. Camera
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+            // Position camera to look down into the well
+            camera.position.set(BOARD_WIDTH * 1.5, BOARD_HEIGHT + 5, BOARD_DEPTH * 1.5);
+            
+            // 3. Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            // 4. Controls
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.target.set(BOARD_WIDTH/2 - 0.5, BOARD_HEIGHT/2, BOARD_DEPTH/2 - 0.5);
+            controls.update();
+
+            // 5. Lights
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(10, 20, 10);
+            dirLight.castShadow = true;
+            scene.add(dirLight);
+
+            // 6. Build Board Visualization (The Well)
+            createBoardVisuals();
+            
+            // 7. Init Game Logic
+            initGameArray();
+            staticBlocksGroup = new THREE.Group();
+            scene.add(staticBlocksGroup);
+
+            spawnPiece();
+            
+            window.addEventListener('resize', onWindowResize);
+            document.addEventListener('keydown', onKeyDown);
+
+            // Start Loop
+            requestAnimationFrame(animate);
+        }
+
+        function createBoardVisuals() {
+            // Floor
+            const floorGeo = new THREE.PlaneGeometry(BOARD_WIDTH, BOARD_DEPTH);
+            const floorMat = new THREE.MeshStandardMaterial({ color: 0x333333, side: THREE.DoubleSide });
+            const floor = new THREE.Mesh(floorGeo, floorMat);
+            floor.rotation.x = Math.PI / 2;
+            floor.position.set((BOARD_WIDTH-1)/2, -0.5, (BOARD_DEPTH-1)/2);
+            scene.add(floor);
+
+            // Wireframe Cage
+            const boxGeo = new THREE.BoxGeometry(BOARD_WIDTH, BOARD_HEIGHT, BOARD_DEPTH);
+            const edges = new THREE.EdgesGeometry(boxGeo);
+            const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x555555 }));
+            line.position.set((BOARD_WIDTH-1)/2, (BOARD_HEIGHT-1)/2, (BOARD_DEPTH-1)/2);
+            scene.add(line);
+
+            // Grid helper on floor
+            const gridHelper = new THREE.GridHelper(Math.max(BOARD_WIDTH, BOARD_DEPTH), Math.max(BOARD_WIDTH, BOARD_DEPTH));
+            gridHelper.position.set((BOARD_WIDTH-1)/2, -0.5, (BOARD_DEPTH-1)/2);
+            scene.add(gridHelper);
+        }
+
+        function initGameArray() {
+            gameBoard = [];
+            for(let y=0; y<BOARD_HEIGHT; y++) {
+                let layer = [];
+                for(let x=0; x<BOARD_WIDTH; x++) {
+                    let row = new Array(BOARD_DEPTH).fill(null);
+                    layer.push(row);
+                }
+                gameBoard.push(layer);
+            }
+        }
+
+        // --- GAME LOGIC ---
+
+        function spawnPiece() {
+            const typeId = Math.floor(Math.random() * SHAPES.length);
+            const shapeData = SHAPES[typeId];
+            
+            activePiece = {
+                x: Math.floor(BOARD_WIDTH / 2),
+                y: BOARD_HEIGHT - 1,
+                z: Math.floor(BOARD_DEPTH / 2),
+                blocks: JSON.parse(JSON.stringify(shapeData.blocks)), // Deep copy
+                color: shapeData.color,
+                meshGroup: new THREE.Group()
+            };
+
+            // Create visual mesh for the piece
+            const mat = new THREE.MeshStandardMaterial({ color: activePiece.color });
+            const edgeMat = new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 2 });
+
+            activePiece.blocks.forEach(b => {
+                const geo = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE);
+                const cube = new THREE.Mesh(geo, mat);
+                
+                // Add black outline for visibility
+                const edges = new THREE.EdgesGeometry(geo);
+                const line = new THREE.LineSegments(edges, edgeMat);
+                cube.add(line);
+                
+                cube.position.set(b[0], b[1], b[2]); // Relative to center
+                activePiece.meshGroup.add(cube);
+            });
+
+            scene.add(activePiece.meshGroup);
+            updatePieceVisuals();
+
+            // Check spawn collision (Game Over)
+            if (!isValidPosition(activePiece.x, activePiece.y, activePiece.z, activePiece.blocks)) {
+                gameOver();
+            }
+        }
+
+        function updatePieceVisuals() {
+            if(!activePiece) return;
+            activePiece.meshGroup.position.set(activePiece.x, activePiece.y, activePiece.z);
+        }
+
+        function isValidPosition(cx, cy, cz, blocks) {
+            for (let b of blocks) {
+                const x = cx + b[0];
+                const y = cy + b[1]; // Note: b[1] is usually 0 for flat pieces, but could vary on rotation
+                const z = cz + b[2];
+
+                // Boundary checks
+                if (x < 0 || x >= BOARD_WIDTH || z < 0 || z >= BOARD_DEPTH || y < 0) {
+                    return false;
+                }
+
+                // Collision with existing blocks
+                // We only check collision if y is within board height
+                if (y < BOARD_HEIGHT && gameBoard[y][x][z] !== null) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        function lockPiece() {
+            activePiece.blocks.forEach(b => {
+                const x = activePiece.x + b[0];
+                const y = activePiece.y + b[1];
+                const z = activePiece.z + b[2];
+
+                if(y >= 0 && y < BOARD_HEIGHT) {
+                    // Add to logical board
+                    gameBoard[y][x][z] = activePiece.color;
+
+                    // Add a permanent mesh
+                    const geo = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE);
+                    const mat = new THREE.MeshStandardMaterial({ color: activePiece.color });
+                    const cube = new THREE.Mesh(geo, mat);
+                    
+                    const edges = new THREE.EdgesGeometry(geo);
+                    const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x000000 }));
+                    cube.add(line);
+
+                    cube.position.set(x, y, z);
+                    cube.userData = { gridY: y }; // Store Y level for line clearing
+                    staticBlocksGroup.add(cube);
+                }
+            });
+
+            // Remove active piece mesh
+            scene.remove(activePiece.meshGroup);
+            activePiece = null;
+
+            checkLines();
+            spawnPiece();
+        }
+
+        function checkLines() {
+            // A line is a full plane (x * z)
+            let linesCleared = 0;
+
+            for (let y = 0; y < BOARD_HEIGHT; y++) {
+                let full = true;
+                for (let x = 0; x < BOARD_WIDTH; x++) {
+                    for (let z = 0; z < BOARD_DEPTH; z++) {
+                        if (gameBoard[y][x][z] === null) {
+                            full = false;
+                            break;
+                        }
+                    }
+                    if (!full) break;
+                }
+
+                if (full) {
+                    linesCleared++;
+                    clearPlane(y);
+                    y--; // Check this index again as blocks fell
+                }
+            }
+
+            if (linesCleared > 0) {
+                score += linesCleared * 100;
+                document.getElementById('score-board').innerText = "SCORE: " + score;
+            }
+        }
+
+        function clearPlane(planeY) {
+            // 1. Update Logic Board
+            for (let y = planeY; y < BOARD_HEIGHT - 1; y++) {
+                gameBoard[y] = JSON.parse(JSON.stringify(gameBoard[y+1]));
+            }
+            // Clear top layer
+            for(let x=0; x<BOARD_WIDTH; x++) {
+                for(let z=0; z<BOARD_DEPTH; z++) {
+                    gameBoard[BOARD_HEIGHT-1][x][z] = null;
+                }
+            }
+
+            // 2. Update Visuals
+            // Remove blocks on the cleared plane
+            const toRemove = [];
+            staticBlocksGroup.children.forEach(mesh => {
+                if (mesh.position.y === planeY) {
+                    toRemove.push(mesh);
+                } else if (mesh.position.y > planeY) {
+                    mesh.position.y -= 1; // Drop blocks above
+                }
+            });
+
+            toRemove.forEach(m => staticBlocksGroup.remove(m));
+        }
+
+        function rotatePiece(axis) {
+            // Axis: 'y' (standard), 'x', 'z'
+            // Simple 90 deg rotation math
+            const newBlocks = activePiece.blocks.map(b => {
+                let x = b[0], y = b[1], z = b[2];
+                if (axis === 'y') return [-z, y, x]; // Rotate around Y (vertical)
+                if (axis === 'x') return [x, -z, y]; // Rotate around X
+                if (axis === 'z') return [-y, x, z]; // Rotate around Z
+                return [x, y, z];
+            });
+
+            if (isValidPosition(activePiece.x, activePiece.y, activePiece.z, newBlocks)) {
+                activePiece.blocks = newBlocks;
+                
+                // Rebuild mesh locally inside the group
+                // (Simpler than rotating group which messes up axes)
+                while(activePiece.meshGroup.children.length > 0){ 
+                    activePiece.meshGroup.remove(activePiece.meshGroup.children[0]); 
+                }
+                
+                const mat = new THREE.MeshStandardMaterial({ color: activePiece.color });
+                const edgeMat = new THREE.LineBasicMaterial({ color: 0x000000 });
+
+                activePiece.blocks.forEach(b => {
+                    const geo = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE);
+                    const cube = new THREE.Mesh(geo, mat);
+                    const edges = new THREE.EdgesGeometry(geo);
+                    const line = new THREE.LineSegments(edges, edgeMat);
+                    cube.add(line);
+                    cube.position.set(b[0], b[1], b[2]);
+                    activePiece.meshGroup.add(cube);
+                });
+            }
+        }
+
+        // --- INPUT ---
+        function onKeyDown(event) {
+            if(isGameOver) return;
+            if(!activePiece) return;
+
+            switch (event.key.toLowerCase()) {
+                case 'w':
+                    if(isValidPosition(activePiece.x, activePiece.y, activePiece.z - 1, activePiece.blocks))
+                        activePiece.z -= 1;
+                    break;
+                case 's':
+                    if(isValidPosition(activePiece.x, activePiece.y, activePiece.z + 1, activePiece.blocks))
+                        activePiece.z += 1;
+                    break;
+                case 'a':
+                    if(isValidPosition(activePiece.x - 1, activePiece.y, activePiece.z, activePiece.blocks))
+                        activePiece.x -= 1;
+                    break;
+                case 'd':
+                    if(isValidPosition(activePiece.x + 1, activePiece.y, activePiece.z, activePiece.blocks))
+                        activePiece.x += 1;
+                    break;
+                case ' ':
+                    // Hard drop
+                    while(isValidPosition(activePiece.x, activePiece.y - 1, activePiece.z, activePiece.blocks)) {
+                        activePiece.y -= 1;
+                    }
+                    lockPiece();
+                    return; // Don't update visuals here, loop handles it
+                case 'q':
+                    rotatePiece('y');
+                    break;
+                case 'e':
+                    // Optional: Rotate on Z axis for complex 3D fit
+                    rotatePiece('z');
+                    break;
+            }
+            updatePieceVisuals();
+        }
+
+        function gameOver() {
+            isGameOver = true;
+            document.getElementById('final-score').innerText = "Score: " + score;
+            document.getElementById('game-over').style.display = "block";
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate(time) {
+            requestAnimationFrame(animate);
+
+            if(!isGameOver && activePiece) {
+                const deltaTime = time - lastTime;
+                
+                if (deltaTime > TICK_RATE) {
+                    if (isValidPosition(activePiece.x, activePiece.y - 1, activePiece.z, activePiece.blocks)) {
+                        activePiece.y -= 1;
+                        updatePieceVisuals();
+                    } else {
+                        lockPiece();
+                    }
+                    lastTime = time;
+                }
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        init();
+
+    </script>
+</body>
+</html>
